@@ -3,8 +3,9 @@
 """
 stock_monitor.py — เฝ้าราคาหุ้นพอร์ตส่วนตัว แจ้งเตือนผ่าน Telegram
 ================================================================
-ทำงานแบบ deterministic ล้วน ไม่เรียก AI เลย => ไม่มีวันติดลิมิตโควตา
-ข้อมูลออกนอกเครื่องแค่ 2 ที่: Finnhub (ดึงราคา) และ Telegram (ส่งข้อความ)
+ราคา / % / สถานะ / การแจ้งเตือน ทำงานแบบ deterministic ล้วน ไม่ผ่าน AI
+ข้อมูลออกนอกเครื่อง: Finnhub (ดึงราคา+ข่าว), Telegram (ส่งข้อความ)
+และ Gemini เฉพาะ "หัวข้อข่าวสาธารณะ" เพื่อแปลเป็นไทย (ปิดได้ที่ NEWS_TRANSLATE_TH)
 
 โหมดการใช้งาน:
     python3 stock_monitor.py            # เช็คราคา + แจ้งเตือนถ้าสถานะเปลี่ยน
@@ -13,12 +14,14 @@ stock_monitor.py — เฝ้าราคาหุ้นพอร์ตส่�
     python3 stock_monitor.py --test     # ทดสอบว่าส่ง Telegram ได้จริง
     python3 stock_monitor.py --dry-run  # เช็คแต่ไม่ส่ง (พิมพ์ผลออกจอ)
 
-หมายเหตุเรื่องข่าว: ดึงหัวข้อข่าวดิบจาก Finnhub มาแสดงตรงๆ ไม่ผ่านการสรุป
-ของ AI ใดๆ ทั้งสิ้น จึงไม่มีทางเกิดการแต่งเนื้อหาหรือแต่งตัวเลขขึ้นมาเอง
+หมายเหตุเรื่องข่าว: ดึงหัวข้อข่าวจริงจาก Finnhub แล้วให้ Gemini "แปล" เป็นไทย
+อย่างเดียว (ไม่สรุป ไม่เลือกข่าว ไม่แตะราคา) เรียกวันละ 1 ครั้งตอนสรุปเช้า
+ถ้าแปลไม่สำเร็จ หรือคำแปลมีตัวเลขที่ไม่มีในต้นฉบับ จะแสดงหัวข้ออังกฤษเดิมแทน
 """
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -48,7 +51,10 @@ PROFIT_2      = +75.0   # กำไรระดับ 2
 QUIET_START_HOUR = 0    # 00:00 น.
 QUIET_END_HOUR   = 6    # ถึง 06:00 น.
 
-# การดึงข่าว (แสดงหัวข้อดิบ ไม่ผ่าน AI)
+# การดึงข่าว
+NEWS_ENABLED       = True   # False = ไม่ต้องส่งข่าวเลย (เหลือแต่ราคา)
+NEWS_TRANSLATE_TH  = True   # True = แปลหัวข้อข่าวเป็นไทยด้วย Gemini, False = อังกฤษต้นฉบับ
+GEMINI_MODEL       = "gemini-flash-lite-latest"   # โมเดลที่ใช้แปล (ตัวเดียวกับที่ Hermes ใช้)
 NEWS_LOOKBACK_DAYS = 3   # ย้อนหลังกี่วัน
 NEWS_PER_STOCK     = 2   # เอาข่าวล่าสุดกี่ชิ้นต่อหุ้น 1 ตัว
 NEWS_TOTAL_MAX     = 6   # รวมทั้งหมดไม่เกินกี่ชิ้น (กันข้อความยาวเกิน)
@@ -130,6 +136,7 @@ def get_secrets():
 
     return {
         "finnhub": pick("FINNHUB_API_KEY", "FINNHUB_KEY"),
+        "gemini":  pick("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         "token":   pick("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "BOT_TOKEN"),
         "chat_id": pick("TELEGRAM_CHAT_ID", "CHAT_ID", "TELEGRAM_ALLOWLIST"),
     }
@@ -243,9 +250,87 @@ def collect_news(api_key):
     return result
 
 
-def format_news_section(news_by_symbol):
-    """จัดรูปแบบข่าวเป็นข้อความ — หัวข้อดิบตามต้นฉบับ ไม่แปล ไม่ย่อ"""
-    if not news_by_symbol:
+def _numbers_in(text):
+    """ดึงตัวเลขที่มี 2 หลักขึ้นไปออกมา (ตัดจุลภาค/จุดท้าย) ใช้ตรวจคำแปล"""
+    found = set()
+    for token in re.findall(r"\d[\d,.]*", text):
+        digits = token.replace(",", "").rstrip(".")
+        if len(digits.replace(".", "")) >= 2:
+            found.add(digits)
+    return found
+
+
+def translate_headlines(headlines, gemini_key):
+    """
+    แปลหัวข้อข่าวเป็นภาษาไทยด้วย Gemini — เรียกครั้งเดียวต่อทั้งชุด
+    คืน list ความยาวเท่าเดิม: ช่องไหนแปลผ่านการตรวจจะเป็นข้อความไทย
+    ช่องไหนไม่ผ่านจะเป็น None (ผู้เรียกจะใช้อังกฤษเดิมแทน)
+    คืน None ทั้งก้อนถ้าเรียก Gemini ไม่สำเร็จ
+    """
+    if not headlines or not gemini_key:
+        return None
+
+    prompt = (
+        "Translate each English news headline in the JSON array below into Thai.\n"
+        "Rules:\n"
+        "- Translate only. Do not summarize, explain, or add anything.\n"
+        "- Keep company names, ticker symbols, people's names and all numbers "
+        "exactly as in the original.\n"
+        "- Return ONLY a JSON array of strings, same length and same order.\n\n"
+        + json.dumps(headlines, ensure_ascii=False)
+    )
+    url = ("https://generativelanguage.googleapis.com/v1beta/models/"
+           "{}:generateContent".format(GEMINI_MODEL))
+    body = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0,
+                             "responseMimeType": "application/json"},
+    }).encode("utf-8")
+
+    result = None
+    for attempt in range(1, 3):
+        try:
+            req = urllib.request.Request(url, data=body, headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": gemini_key,
+            })
+            with urllib.request.urlopen(req, timeout=40) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            if text.startswith("```"):
+                text = text.strip("`").strip()
+                if text.lower().startswith("json"):
+                    text = text[4:].strip()
+            result = json.loads(text)
+            break
+        except Exception as e:
+            log("แปลข่าวไม่สำเร็จ (ครั้งที่ {}): {}".format(attempt, e))
+            if attempt < 2:
+                time.sleep(5)
+
+    if not isinstance(result, list) or len(result) != len(headlines):
+        if result is not None:
+            log("คำแปลที่ได้รูปแบบไม่ถูกต้อง — ใช้หัวข้อต้นฉบับแทน")
+        return None
+
+    checked = []
+    for original, thai in zip(headlines, result):
+        if not isinstance(thai, str) or not thai.strip():
+            checked.append(None)
+            continue
+        thai = " ".join(thai.split())
+        # กันการแต่งตัวเลข: เลขทุกตัวในคำแปลต้องมีอยู่ในต้นฉบับ
+        if not _numbers_in(thai) <= _numbers_in(original):
+            log("คำแปลมีตัวเลขที่ไม่มีในต้นฉบับ — ใช้อังกฤษเดิม: {}".format(original))
+            checked.append(None)
+            continue
+        checked.append(thai)
+    return checked
+
+
+def format_news_section(news_by_symbol, gemini_key=None):
+    """จัดรูปแบบข่าวเป็นข้อความ — แปลไทยถ้าเปิดไว้และแปลสำเร็จ"""
+    if not NEWS_ENABLED or not news_by_symbol:
         return []
 
     # จัดคิวแบบวนรอบ: ให้ทุกตัวได้ข่าวชิ้นแรกก่อน แล้วค่อยวนรอบถัดไป
@@ -261,11 +346,24 @@ def format_news_section(news_by_symbol):
     if not selected:
         return []
 
-    lines = ["", "📰 ข่าวล่าสุด (หัวข้อจากต้นทางโดยตรง)"]
-    for symbol, item in selected:
+    thai = None
+    if NEWS_TRANSLATE_TH:
+        thai = translate_headlines([item["headline"] for _, item in selected],
+                                   gemini_key)
+
+    if thai and any(thai):
+        header = "📰 ข่าวล่าสุด (แปลไทยอัตโนมัติ — ต้นฉบับอยู่ในลิงก์)"
+    elif NEWS_TRANSLATE_TH:
+        header = "📰 ข่าวล่าสุด (รอบนี้แปลไม่สำเร็จ แสดงหัวข้อต้นฉบับ)"
+    else:
+        header = "📰 ข่าวล่าสุด (หัวข้อจากต้นทางโดยตรง)"
+
+    lines = ["", header]
+    for index, (symbol, item) in enumerate(selected):
+        headline = (thai[index] if thai and thai[index] else item["headline"])
         source = " — {}".format(item["source"]) if item["source"] else ""
         lines.append("")
-        lines.append("[{}] {}{}".format(symbol, item["headline"], source))
+        lines.append("[{}] {}{}".format(symbol, headline, source))
         if NEWS_SHOW_LINK and item["url"]:
             lines.append(item["url"])
 
@@ -454,7 +552,9 @@ def run_summary(secrets, dry_run=False):
         else:
             lines.append("✅ ไม่มีตัวไหนหลุดเกณฑ์เฝ้าระวัง")
 
-    lines.extend(format_news_section(collect_news(secrets["finnhub"])))
+    if NEWS_ENABLED:
+        lines.extend(format_news_section(collect_news(secrets["finnhub"]),
+                                         secrets.get("gemini")))
 
     lines.append("")
     lines.append("คำเตือน: ข้อมูลนี้จัดทำเพื่อการติดตามพอร์ตส่วนตัวเท่านั้น "
@@ -479,8 +579,13 @@ def run_summary(secrets, dry_run=False):
 
 def run_news(secrets, dry_run=False):
     """ดึงข่าวอย่างเดียว — ใช้ทดสอบว่าดึงข่าวได้ไหม"""
+    if not NEWS_ENABLED:
+        print("ปิดข่าวไว้ (NEWS_ENABLED = False)")
+        return
+    if NEWS_TRANSLATE_TH and not secrets.get("gemini"):
+        print("⚠️ หา GEMINI_API_KEY / GOOGLE_API_KEY ไม่เจอ — จะแสดงหัวข้ออังกฤษ")
     news = collect_news(secrets["finnhub"])
-    lines = format_news_section(news)
+    lines = format_news_section(news, secrets.get("gemini"))
     if not lines:
         print("ไม่พบข่าวในช่วง {} วันที่ผ่านมา (หรือดึงไม่สำเร็จ)".format(
             NEWS_LOOKBACK_DAYS))
